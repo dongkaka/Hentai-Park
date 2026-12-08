@@ -1,4 +1,5 @@
 using Microsoft.UI.Composition.SystemBackdrops;
+using Microsoft.UI.Input;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
@@ -118,11 +119,7 @@ public sealed class MainWindow : Window
         ParkTheme.Refresh();
         ApplyBackdrop();
 
-        var hwnd = NativeWindowHelper.GetHwnd(this);
-        if (AppHost.Instance.Sources.HostWindowHandle == 0)
-        {
-            AppHost.Instance.Sources.HostWindowHandle = hwnd;
-        }
+        EnsureHostWindow();
 
         NativeWindowHelper.ResizeWindow(this, standaloneWork is null ? 1440 : 1180, standaloneWork is null ? 900 : 840);
 
@@ -251,8 +248,11 @@ public sealed class MainWindow : Window
         DispatcherQueue.TryEnqueue(() =>
         {
             if (!OpenWindows.Contains(this)) return;
+            EnsureHostWindow();
             if (_standaloneWork is null) SelectPrimarySection("discover", domainFilter: null);
             else NavigatePrimary(() => WorkDetailAndReadersViews.CreateWorkDetailView(_standaloneWork, this, CreateCallbacks()), recordHistory: false);
+            if (!_paneShadowReleased && _navView is not null) ReleasePaneShadowInput(_navView);
+            UpdateInputPassthrough();
         });
         DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
         {
@@ -273,9 +273,9 @@ public sealed class MainWindow : Window
         var bar = new Grid
         {
             Height = 46,
+            VerticalAlignment = VerticalAlignment.Top,
             Padding = new Thickness(10, 0, 148, 0),
             ColumnSpacing = 10,
-            Background = new SolidColorBrush(Windows.UI.Color.FromArgb(0, 0, 0, 0)),
         };
         bar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         bar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
@@ -329,7 +329,15 @@ public sealed class MainWindow : Window
         Grid.SetColumn(brandRow, 1);
         bar.Children.Add(brandRow);
 
-        _titleBarDragRegion = new Grid { Background = new SolidColorBrush(Windows.UI.Color.FromArgb(0, 0, 0, 0)) };
+        // 只这一格是窗口拖动区。高度锁在标题栏内，避免未完成布局时被当成整列客户区。
+        _titleBarDragRegion = new Grid
+        {
+            Background = new SolidColorBrush(Windows.UI.Color.FromArgb(0, 0, 0, 0)),
+            VerticalAlignment = VerticalAlignment.Stretch,
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            MaxHeight = 46,
+        };
+        _titleBarDragRegion.SizeChanged += (_, _) => UpdateInputPassthrough();
         Grid.SetColumn(_titleBarDragRegion, 2);
         bar.Children.Add(_titleBarDragRegion);
 
@@ -402,7 +410,14 @@ public sealed class MainWindow : Window
             CompactModeThresholdWidth = 0,
             ExpandedModeThresholdWidth = 840,
             OpenPaneLength = 228,
+            IsTitleBarAutoPaddingEnabled = false,
             Background = new SolidColorBrush(Windows.UI.Color.FromArgb(0, 0, 0, 0)),
+        };
+        nav.Loaded += (_, _) => ReleasePaneShadowInput(nav);
+        nav.SizeChanged += (_, _) =>
+        {
+            if (!_paneShadowReleased) ReleasePaneShadowInput(nav);
+            UpdateInputPassthrough();
         };
 
         PopulateNavigation(nav);
@@ -458,6 +473,71 @@ public sealed class MainWindow : Window
 
         nav.Content = _workspaceTabs;
         return nav;
+    }
+
+    private bool _paneShadowReleased;
+
+    /// <summary>
+    /// NavigationView 模板里的 ShadowCaster 宽为 OpenPaneLength、纵贯窗格，叠在菜单之上。
+    /// 展开时 Opacity 为 0，但仍参与命中测试，侧栏点击会被这层收走。
+    /// </summary>
+    private void ReleasePaneShadowInput(DependencyObject node)
+    {
+        if (_paneShadowReleased) return;
+        var count = VisualTreeHelper.GetChildrenCount(node);
+        for (var i = 0; i < count; i++)
+        {
+            var child = VisualTreeHelper.GetChild(node, i);
+            if (child is Grid grid && (grid.Name == "ShadowCaster" ||
+                (Grid.GetRowSpan(grid) >= 2
+                 && grid.HorizontalAlignment == HorizontalAlignment.Left
+                 && grid.RenderTransform is CompositeTransform
+                 && grid.Children.Count == 0)))
+            {
+                grid.IsHitTestVisible = false;
+                _paneShadowReleased = true;
+                return;
+            }
+            ReleasePaneShadowInput(child);
+            if (_paneShadowReleased) return;
+        }
+    }
+
+    /// <summary>
+    /// SetTitleBar 在拖动区尚未量到尺寸时会退回默认非客户区。把侧栏和标题栏里的可点控件登记为穿透，点击才能到达按钮。
+    /// </summary>
+    private void UpdateInputPassthrough()
+    {
+        if (_closing || _rootGrid?.XamlRoot is not { } xamlRoot || _navView is null) return;
+        if (_navView.ActualWidth <= 0 || _navView.ActualHeight <= 0) return;
+        var scale = xamlRoot.RasterizationScale;
+        if (scale <= 0) return;
+
+        var rects = new List<Windows.Graphics.RectInt32>();
+        void Add(FrameworkElement element)
+        {
+            if (element.XamlRoot is null || element.ActualWidth <= 0 || element.ActualHeight <= 0) return;
+            var bounds = element.TransformToVisual(null).TransformBounds(
+                new Windows.Foundation.Rect(0, 0, element.ActualWidth, element.ActualHeight));
+            var width = (int)Math.Round(bounds.Width * scale);
+            var height = (int)Math.Round(bounds.Height * scale);
+            if (width <= 0 || height <= 0) return;
+            rects.Add(new Windows.Graphics.RectInt32
+            {
+                X = (int)Math.Round(bounds.X * scale),
+                Y = (int)Math.Round(bounds.Y * scale),
+                Width = width,
+                Height = height,
+            });
+        }
+
+        Add(_navView);
+        Add(_backButton);
+        Add(_globalSearchBox);
+        if (_incognitoPill.Visibility == Visibility.Visible) Add(_incognitoPill);
+        if (rects.Count == 0) return;
+        InputNonClientPointerSource.GetForWindowId(NativeWindowHelper.GetAppWindow(this).Id)
+            .SetRegionRects(NonClientRegionKind.Passthrough, rects.ToArray());
     }
 
     private static void PopulateNavigation(NavigationView nav)
@@ -929,7 +1009,10 @@ public sealed class MainWindow : Window
         DispatcherQueue.TryEnqueue(() =>
         {
             if (_incognitoPill is not null)
+            {
                 _incognitoPill.Visibility = AppSettings.Instance.Incognito ? Visibility.Visible : Visibility.Collapsed;
+                UpdateInputPassthrough();
+            }
 
             if (key is "secureScreen" or "appLock")
                 ApplySecurityAndTheme();
@@ -959,6 +1042,7 @@ public sealed class MainWindow : Window
         ParkTheme.Refresh();
         _rootGrid.RequestedTheme = ParkTheme.Current.IsDark ? ElementTheme.Dark : ElementTheme.Light;
         NativeWindowHelper.ConfigureCustomTitleBar(this, _titleBarDragRegion, ParkTheme.Current.IsDark);
+        UpdateInputPassthrough();
     }
 
     private void RefreshShellLocale()
@@ -967,6 +1051,7 @@ public sealed class MainWindow : Window
         {
             if (!OpenWindows.Contains(this) || _closing) return;
             _rootGrid.FlowDirection = L.IsRtl ? FlowDirection.RightToLeft : FlowDirection.LeftToRight;
+            UpdateInputPassthrough();
             ToolTipService.SetToolTip(_backButton, L.Tr("返回"));
             _globalSearchBox.PlaceholderText = L.Tr("全局搜索、粘贴链接或输入番号 (Ctrl+K)");
             ((StackPanel)_incognitoPill.Child).Children.OfType<TextBlock>().Single().Text = L.Tr("无痕浏览");
@@ -1014,9 +1099,17 @@ public sealed class MainWindow : Window
         current = next;
     }
 
+    private void EnsureHostWindow()
+    {
+        var hwnd = NativeWindowHelper.GetHwnd(this);
+        if (hwnd != 0 && AppHost.Instance.Sources.HostWindowHandle == 0)
+            AppHost.Instance.Sources.HostWindowHandle = hwnd;
+    }
+
     private void OnWindowActivated(object sender, WindowActivatedEventArgs args)
     {
         _active = args.WindowActivationState != WindowActivationState.Deactivated;
+        if (_active) EnsureHostWindow();
         if (!AppSettings.Instance.AppLock) return;
         if (_active)
         {
