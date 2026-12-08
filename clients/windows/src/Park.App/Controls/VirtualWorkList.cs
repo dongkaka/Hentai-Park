@@ -113,9 +113,9 @@ internal static class VirtualWorkList
         Func<WorkItem, string?>? shelfStatus,
         Action<Button, TextBlock>? bindTitle,
         bool novelAsRow,
-        bool references) : ElementFactory
+        bool references) : IElementFactory
     {
-        protected override UIElement GetElementCore(ElementFactoryGetArgs args)
+        public UIElement GetElement(ElementFactoryGetArgs args)
         {
             var item = (WorkItem)args.Data;
             if (references)
@@ -127,12 +127,12 @@ internal static class VirtualWorkList
             return WorkCardBuilder.CreateCard(item, callbacks, width, showSource, status, bindTitle);
         }
 
-        protected override void RecycleElementCore(ElementFactoryRecycleArgs args) => CancelCovers(args.Element);
+        public void RecycleElement(ElementFactoryRecycleArgs args) => CancelCovers(args.Element);
     }
 
-    private sealed class CheckFactory(ISet<string> selected) : ElementFactory
+    private sealed class CheckFactory(ISet<string> selected) : IElementFactory
     {
-        protected override UIElement GetElementCore(ElementFactoryGetArgs args)
+        public UIElement GetElement(ElementFactoryGetArgs args)
         {
             var item = (WorkItem)args.Data;
             var box = new CheckBox { Content = item.Title, IsChecked = selected.Contains(item.Uid) };
@@ -141,6 +141,6 @@ internal static class VirtualWorkList
             return box;
         }
 
-        protected override void RecycleElementCore(ElementFactoryRecycleArgs args) { }
+        public void RecycleElement(ElementFactoryRecycleArgs args) { }
     }
 }

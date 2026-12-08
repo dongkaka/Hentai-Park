@@ -407,19 +407,19 @@ public static class DiscoverAndSearchViews
         pageGrid.Children.Add(resultsScroll);
         pageGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         var moreError = new TextBlock { TextWrapping = TextWrapping.Wrap, HorizontalAlignment = HorizontalAlignment.Center };
-        var moreBtn = ParkKit.TonalButton(L.Tr("加载更多"), "\uE74B", onClick: () => _ = LoadPageAsync(true));
-        moreBtn.HorizontalAlignment = HorizontalAlignment.Center;
-        var moreHost = new StackPanel { Spacing = 8, HorizontalAlignment = HorizontalAlignment.Center, Visibility = Visibility.Collapsed };
-        moreHost.Children.Add(moreError);
-        moreHost.Children.Add(moreBtn);
-        Grid.SetRow(moreHost, 3);
-        pageGrid.Children.Add(moreHost);
-
         var cachedItems = new List<WorkItem>();
         var visibleItems = new System.Collections.ObjectModel.ObservableCollection<WorkItem>();
         ItemsRepeater? resultList = null;
         var resultRows = false;
         var hasNextPage = false;
+        var moreHost = new StackPanel { Spacing = 8, HorizontalAlignment = HorizontalAlignment.Center, Visibility = Visibility.Collapsed };
+        Button moreBtn = null!;
+        moreBtn = ParkKit.TonalButton(L.Tr("加载更多"), "\uE74B", onClick: () => _ = LoadPageAsync(true));
+        moreBtn.HorizontalAlignment = HorizontalAlignment.Center;
+        moreHost.Children.Add(moreError);
+        moreHost.Children.Add(moreBtn);
+        Grid.SetRow(moreHost, 3);
+        pageGrid.Children.Add(moreHost);
 
         string? nextPageError = null;
 
@@ -840,7 +840,7 @@ public static class DiscoverAndSearchViews
                 }
             }
             var groupVisible = false;
-            groupBox.EffectiveViewportChanged += (_, e) =>
+            groupBox.EffectiveViewportChanged += (sender, e) =>
             {
                 var rect = e.EffectiveViewport;
                 groupVisible = rect.Bottom > 0 && rect.Right > 0 && rect.Top < groupBox.ActualHeight && rect.Left < groupBox.ActualWidth;
