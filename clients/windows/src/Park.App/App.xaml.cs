@@ -40,8 +40,9 @@ public partial class App : Application
         {
             await Task.Run(() => AppHost.Instance.InitializeAsync());
             _window = new MainWindow();
-            _window.Activate();
+            // 先关掉启动壳再激活主窗口，避免它的输入桥留在新窗口客户区上。
             splash.Close();
+            _window.Activate();
         }
         catch (Exception ex)
         {

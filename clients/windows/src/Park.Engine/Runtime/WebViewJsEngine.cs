@@ -363,6 +363,8 @@ internal sealed class IsolatedSourceRuntime : IAsyncDisposable
         opts.IsInPrivateModeEnabled = true;
 
         _controller = await _env.CreateCoreWebView2ControllerAsync(hostHwnd, opts);
+        // 无界面插件宿主。部分 WebView2 在设置 Bounds 前会用宿主客户区大小创建子窗口，盖住侧栏并吃掉点击。
+        _controller.Bounds = new System.Drawing.Rectangle(0, 0, 0, 0);
         _controller.IsVisible = false;
         _webView = _controller.CoreWebView2;
         if (!_webView.Profile.IsInPrivateModeEnabled ||
