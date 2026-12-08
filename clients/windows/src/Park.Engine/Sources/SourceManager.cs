@@ -102,44 +102,64 @@ public sealed partial class SourceManager
 
         if (sourcesArr.ValueKind != JsonValueKind.Array) return;
 
-        var cacheDirty = false;
-        _bundledOrder.Clear();
+        var jobs = new List<BundledScriptJob>();
         foreach (var entry in sourcesArr.EnumerateArray())
         {
             var key = entry.GetProperty("key").GetString() ?? string.Empty;
             if (string.IsNullOrEmpty(key)) continue;
-
             var fileRel = entry.TryGetProperty("file", out var fEl) ? fEl.GetString() : $"{key}.js";
             var scriptPath = Path.Combine(sourcesDir, fileRel ?? $"{key}.js");
             if (!File.Exists(scriptPath)) continue;
-            _bundledOrder.Add(key);
+            jobs.Add(new BundledScriptJob(
+                key,
+                scriptPath,
+                entry.GetRawText(),
+                entry.TryGetProperty("reverseSearchCategory", out var group) ? group.GetString() ?? "general" : "general"));
+        }
 
-            var scriptBytes = await File.ReadAllBytesAsync(scriptPath, ct).ConfigureAwait(false);
-            var sha = Convert.ToHexStringLower(SHA256.HashData(scriptBytes));
-            var cacheKey = $"{key}:{sha}:{runtimeHash}";
+        var stamps = await ReadScriptStampsAsync(ct).ConfigureAwait(false);
+        var cacheKeys = new HashSet<string>(cachedManifests.Select(pair => pair.Key), StringComparer.Ordinal);
+        var loaded = new BundledScriptLoad[jobs.Count];
+        await Parallel.ForEachAsync(Enumerable.Range(0, jobs.Count), new ParallelOptions
+        {
+            MaxDegreeOfParallelism = 4,
+            CancellationToken = ct,
+        }, async (index, token) =>
+        {
+            loaded[index] = await ReadBundledScriptAsync(jobs[index], runtimeHash, stamps, cacheKeys, token).ConfigureAwait(false);
+        }).ConfigureAwait(false);
 
-            SourceManifest manifest;
-            if (cachedManifests[cacheKey] is JsonObject hitObj)
+        var cacheDirty = false;
+        var stampsDirty = false;
+        var nextStamps = new Dictionary<string, ScriptStamp>(StringComparer.Ordinal);
+        _bundledOrder.Clear();
+        foreach (var item in loaded)
+        {
+            _bundledOrder.Add(item.Key);
+            var cacheKey = $"{item.Key}:{item.Sha}:{runtimeHash}";
+            JsonObject manifestJson;
+            if (item.ReuseCache && cachedManifests[cacheKey] is JsonObject hit)
             {
-                manifest = SourceManifest.FromJson(hitObj);
+                manifestJson = hit;
             }
             else
             {
-                var code = Encoding.UTF8.GetString(scriptBytes);
-                var synthesized = SynthesizeStaticManifestFromIndexAndScript(entry, code);
-                manifest = SourceManifest.FromJson(synthesized);
-                cachedManifests[cacheKey] = synthesized;
+                var bytes = item.Bytes ?? await File.ReadAllBytesAsync(item.ScriptPath, ct).ConfigureAwait(false);
+                using var entryDoc = JsonDocument.Parse(item.EntryJson);
+                manifestJson = SynthesizeStaticManifestFromIndexAndScript(entryDoc.RootElement, Encoding.UTF8.GetString(bytes));
+                cachedManifests[cacheKey] = manifestJson;
                 cacheDirty = true;
             }
-
-            _records[key] = new InstalledSourceRecord
+            if (!item.StampMatched) stampsDirty = true;
+            nextStamps[item.Key] = new ScriptStamp { Length = item.Length, WriteTicks = item.WriteTicks, Sha = item.Sha };
+            _records[item.Key] = new InstalledSourceRecord
             {
-                Key = key,
-                ScriptPath = scriptPath,
-                ScriptSha256 = sha,
-                Manifest = manifest,
-                ReverseSearchCategory = entry.TryGetProperty("reverseSearchCategory", out var group) ? group.GetString() ?? "general" : "general",
-                Enabled = GetSavedEnabledState(key),
+                Key = item.Key,
+                ScriptPath = item.ScriptPath,
+                ScriptSha256 = item.Sha,
+                Manifest = SourceManifest.FromJson(manifestJson),
+                ReverseSearchCategory = item.ReverseCategory,
+                Enabled = GetSavedEnabledState(item.Key),
                 IsBuiltIn = true,
             };
         }
@@ -147,6 +167,11 @@ public sealed partial class SourceManager
         if (cacheDirty)
         {
             await AppPaths.WriteTextAtomicAsync(cachePath, cachedManifests.ToJsonString(), ct).ConfigureAwait(false);
+        }
+        if (stampsDirty || nextStamps.Count != stamps.Count)
+        {
+            try { await WriteScriptStampsAsync(nextStamps, ct).ConfigureAwait(false); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { /* 下次启动重新计算哈希。 */ }
         }
 
         SourcesChanged?.Invoke();
@@ -1121,5 +1146,59 @@ public sealed partial class SourceManager
             try { File.Delete(logFile); } catch { /* ignore */ }
         }
         return Task.CompletedTask;
+    }
+
+    private sealed class ScriptStamp
+    {
+        public long Length { get; set; }
+        public long WriteTicks { get; set; }
+        public string Sha { get; set; } = "";
+    }
+
+    private readonly record struct BundledScriptJob(string Key, string ScriptPath, string EntryJson, string ReverseCategory);
+
+    private readonly record struct BundledScriptLoad(
+        string Key, string ScriptPath, string EntryJson, string ReverseCategory,
+        string Sha, long Length, long WriteTicks, bool StampMatched, bool ReuseCache, byte[]? Bytes);
+
+    private static string ScriptStampPath => Path.Combine(AppPaths.DataRoot, "source_script_stamps.json");
+
+    private static async Task<Dictionary<string, ScriptStamp>> ReadScriptStampsAsync(CancellationToken ct)
+    {
+        try
+        {
+            if (!File.Exists(ScriptStampPath)) return new(StringComparer.Ordinal);
+            var json = await File.ReadAllTextAsync(ScriptStampPath, ct).ConfigureAwait(false);
+            return JsonSerializer.Deserialize<Dictionary<string, ScriptStamp>>(json) ?? new(StringComparer.Ordinal);
+        }
+        catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException)
+        {
+            return new(StringComparer.Ordinal);
+        }
+    }
+
+    private static Task WriteScriptStampsAsync(Dictionary<string, ScriptStamp> stamps, CancellationToken ct) =>
+        AppPaths.WriteTextAtomicAsync(ScriptStampPath, JsonSerializer.Serialize(stamps), ct);
+
+    private static async Task<BundledScriptLoad> ReadBundledScriptAsync(
+        BundledScriptJob job, string runtimeHash, Dictionary<string, ScriptStamp> stamps,
+        HashSet<string> cacheKeys, CancellationToken ct)
+    {
+        var info = new FileInfo(job.ScriptPath);
+        var length = info.Length;
+        var ticks = info.LastWriteTimeUtc.Ticks;
+        if (stamps.TryGetValue(job.Key, out var stamp) && !string.IsNullOrEmpty(stamp.Sha) &&
+            stamp.Length == length && stamp.WriteTicks == ticks &&
+            cacheKeys.Contains($"{job.Key}:{stamp.Sha}:{runtimeHash}"))
+        {
+            return new BundledScriptLoad(job.Key, job.ScriptPath, job.EntryJson, job.ReverseCategory,
+                stamp.Sha, length, ticks, StampMatched: true, ReuseCache: true, Bytes: null);
+        }
+
+        var bytes = await File.ReadAllBytesAsync(job.ScriptPath, ct).ConfigureAwait(false);
+        var sha = Convert.ToHexStringLower(SHA256.HashData(bytes));
+        var reuse = cacheKeys.Contains($"{job.Key}:{sha}:{runtimeHash}");
+        return new BundledScriptLoad(job.Key, job.ScriptPath, job.EntryJson, job.ReverseCategory,
+            sha, length, ticks, StampMatched: false, ReuseCache: reuse, Bytes: reuse ? null : bytes);
     }
 }

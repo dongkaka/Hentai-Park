@@ -43,7 +43,7 @@ internal static class WorkInformation
                 {
                     var image = new Image { MaxHeight = 300, Stretch = Stretch.Uniform, HorizontalAlignment = HorizontalAlignment.Left };
                     content.Children.Add(image);
-                    _ = WorkCardBuilder.LoadCoverIntoImageAsync(source, cover, image);
+                    _ = WorkCardBuilder.LoadCoverIntoImageAsync(source, cover, image, decodeWidth: 480);
                 }
                 AddText(data["description"]?.ToString() ?? "");
                 foreach (var (key, label) in new[] {

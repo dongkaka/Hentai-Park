@@ -26,12 +26,19 @@ internal static class DiscoveryFeed
             {
                 var page = await AppHost.Instance.Sources.FetchFeedAsync(source, ct: request.Token);
                 if (request.IsCancellationRequested) return;
-                var cards = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
-                foreach (var work in page.Items.Where(w => !AppHost.Instance.CurrentBlockEngine.IsBlocked(w)).Take(12))
-                    cards.Children.Add(WorkCardBuilder.CreateCard(work, actions, width: 152, bindTitle: titles.Bind));
+                var cards = page.Items.Where(w => !AppHost.Instance.CurrentBlockEngine.IsBlocked(w)).Take(12).ToList();
                 shelf.Children.Clear();
-                if (cards.Children.Count > 0) shelf.Children.Add(new ScrollViewer { Content = cards, HorizontalScrollBarVisibility = ScrollBarVisibility.Auto,
-                    HorizontalScrollMode = ScrollMode.Enabled, VerticalScrollMode = ScrollMode.Disabled, VerticalScrollBarVisibility = ScrollBarVisibility.Disabled });
+                if (cards.Count > 0)
+                {
+                    shelf.Children.Add(new ScrollViewer
+                    {
+                        Content = VirtualWorkList.Horizontal(cards, actions, 152, titles.Bind),
+                        HorizontalScrollBarVisibility = ScrollBarVisibility.Auto,
+                        HorizontalScrollMode = ScrollMode.Enabled,
+                        VerticalScrollMode = ScrollMode.Disabled,
+                        VerticalScrollBarVisibility = ScrollBarVisibility.Disabled,
+                    });
+                }
                 else shelf.Children.Add(new TextBlock { Text = L.Tr("没有结果") });
             }
             catch (Exception) when (request.IsCancellationRequested) { }

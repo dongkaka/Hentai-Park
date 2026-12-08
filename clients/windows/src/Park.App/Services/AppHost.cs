@@ -39,9 +39,9 @@ public sealed class AppHost
         AppPaths.EnsureDirectories();
 
         Database = new ParkDatabase();
-        await Database.InitializeAsync();
-        await AppLog.Instance.InitializeAsync();
-        await AppSettings.Instance.LoadAsync();
+        await Database.InitializeAsync().ConfigureAwait(false);
+        await AppLog.Instance.InitializeAsync().ConfigureAwait(false);
+        await AppSettings.Instance.LoadAsync().ConfigureAwait(false);
         L.Initialize(AppSettings.Instance.Language);
         RebuildBlockEngine();
 
@@ -57,7 +57,7 @@ public sealed class AppHost
 
         Downloads = new DownloadCoordinator(Database);
         Cookies = new SourceCookieStore();
-        await Cookies.LoadAllAsync();
+        await Cookies.LoadAllAsync().ConfigureAwait(false);
 
         Http = new ParkHttpService(Cookies);
         Images = new ImagePipeline(Http);
@@ -68,7 +68,7 @@ public sealed class AppHost
             onPersist: (key, storeObj, flush) => Sources.HandleRuntimePersistAsync(key, storeObj, flush));
 
         Sources = new SourceManager(JsEngine, Http, Cookies);
-        await Sources.InitializeAsync();
+        await Sources.InitializeAsync().ConfigureAwait(false);
         Subscriptions = new SubscriptionChecks(Database, Sources);
         Subscriptions.Start();
         Backups = new BackupService(Library,Sources.BackupRegistry,
@@ -92,7 +92,7 @@ public sealed class AppHost
             using var menu = await Sources.GameMenuAsync(key.Source,key.Work,token);
             return await Sources.ResolveGameAsync(menu,key.Edition,key.Channel,null,token);
         };
-        await Downloads.LoadFromDatabaseAsync();
+        await Downloads.LoadFromDatabaseAsync(start: false).ConfigureAwait(false);
 
         Shutdown = new DesktopShutdown(
             prepare: async () =>
@@ -131,6 +131,11 @@ public sealed class AppHost
             ["stage"] = "complete",
             ["outcome"] = "ready",
         });
+    }
+
+    public void StartPendingDownloads()
+    {
+        if (_initialized) Downloads.StartPending();
     }
 
     private void RebuildBlockEngine()

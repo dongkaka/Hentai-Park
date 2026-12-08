@@ -52,7 +52,7 @@ internal static class DetailThumbnails
                 {
                     if (image.Source is not null) return;
                     if (entry.Width <= 0 || entry.Height <= 0)
-                        await WorkCardBuilder.LoadCoverIntoImageAsync(site, entry.Url, image);
+                        await WorkCardBuilder.LoadCoverIntoImageAsync(site, entry.Url, image, decodeWidth: 88);
                     else await LoadSpriteAsync(entry, site, image);
                 };
                 grid.Items.Add(button);

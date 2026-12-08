@@ -24,16 +24,17 @@ public static partial class L
 
     public static void Initialize(string? preferredLocale = null)
     {
-        var loaded = new Dictionary<string, Dictionary<string, string>>(StringComparer.Ordinal);
+        var specs = PublicContract.Languages;
         var assetsRoot = AppPaths.AssetsRoot;
-
-        foreach (var spec in PublicContract.Languages)
+        var loaded = new Dictionary<string, Dictionary<string, string>>(StringComparer.Ordinal);
+        Parallel.For(0, specs.Count, i =>
         {
             var merged = new Dictionary<string, string>(StringComparer.Ordinal);
+            var spec = specs[i];
             MergeJsonFile(merged, Path.Combine(assetsRoot, "i18n", $"{spec.Id}.json"));
             MergeJsonFile(merged, Path.Combine(assetsRoot, "windows-locales", $"{spec.Id}.json"));
-            loaded[spec.Id] = merged;
-        }
+            lock (loaded) loaded[spec.Id] = merged;
+        });
 
         lock (Sync)
         {

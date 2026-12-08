@@ -29,6 +29,8 @@ node 'clients/windows/scripts/check-localizations.mjs'
 dotnet build 'clients/windows/src/Park.App/Park.App.csproj' -c Release
 ```
 
+`Park.App` 的发布配置启用 ReadyToRun 与 TieredPGO。下面的 `dotnet publish` 会为自包含程序生成预编译镜像，缩短 Windows 上的冷启动 JIT。日常 `dotnet build` 不生成该镜像。
+
 生成便携目录（Unpackaged 自包含部署，`WindowsPackageType=None`）：
 
 ```powershell
@@ -48,6 +50,10 @@ node 'clients/windows/scripts/package-release.mjs' package x64
 - `.github/workflows/windows-ci.yml`：仅供 `workflow_call` 调用，在 `windows-latest` 执行共享资产同步、八语言文案扫描与 WinUI 3 Release 编译检查。
 - `.github/workflows/windows-release.yml` 由主发布工作流调用。推送对应版本标签后，Windows 检查通过即构建 x64 和 ARM64 安装程序、便携 ZIP 及校验文件，由主流程与移动端产物一起上传。每个目标独立构建对应架构的 `park_ffi.dll`。打包前核对主程序和核心 DLL 的 PE 架构。
 - 代码签名：`release` 环境同时配置 `WINDOWS_PFX_BASE64` 与 `WINDOWS_PFX_PASSWORD` 时自动对主程序与安装包执行 SHA-256 Authenticode 签名及校验，结束后在 `always()` 步骤销毁 `test/signing/` 临时证书材料；部分缺失直接失败，完全未配置时输出带 `-unsigned` 标识的分发包。
+
+## 启动与界面流畅度
+
+主窗口出现前只显示轻量启动壳。设置、书库和站点清单在后台线程准备，避免把脚本读取和数据库打开堵在 UI 线程上。未变化的内置站点脚本按文件长度和最后写入时间跳过重复读取与 SHA-256；清单缓存仍然用脚本哈希和运行时哈希作键。下载队列在主窗口完成首次呈现后才开始传输。发现页的分区书架分批挂上，作品网格、收藏和下载列表按可见区域生成，封面按显示尺寸解码。页面切换使用 150ms 淡入；系统关闭动画效果时不播放。
 
 ## 运行机制与安全边界
 

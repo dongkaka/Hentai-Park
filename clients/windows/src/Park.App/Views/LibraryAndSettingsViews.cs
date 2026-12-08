@@ -2,6 +2,7 @@ using Microsoft.UI.Text;
 using System.Text.Json.Nodes;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Markup;
 using Park.App.Controls;
 using Park.App.Interop;
 using Park.App.Services;
@@ -132,9 +133,20 @@ public static class LibraryAndSettingsViews
             finally { importComic.IsEnabled = true; }
         };
         var listHost = new StackPanel { Spacing = 12 };
-        stack.Children.Add(listHost);
+        stack.Children.Add(new ScrollViewer
+        {
+            Content = listHost,
+            MaxHeight = 240,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+            HorizontalScrollMode = ScrollMode.Disabled,
+        });
         var games = new GameDownloadRows(hostWindow);
-        stack.Children.Add(games);
+        var resultsHost = new Grid { Padding = new Thickness(24, 0, 24, 8) };
+        var resultsRow = new RowDefinition { Height = GridLength.Auto };
+        ListView? taskList = null;
+        var taskSignature = "";
+        var bars = new Dictionary<string, (ProgressBar Bar, TextBlock Label)>(StringComparer.Ordinal);
+        DataTemplate? taskTemplate = null;
         FrameworkElement? empty = null;
         games.VisibilityChanged += () => { if(empty is not null) empty.Visibility=games.HasRows?Visibility.Collapsed:Visibility.Visible; };
         bool showingDialog = false;
@@ -196,17 +208,98 @@ public static class LibraryAndSettingsViews
             }
         }
 
+        void BindTask(Grid grid, DownloadTaskItem task)
+        {
+            grid.Children.Clear();
+            grid.Tag = task.Uid;
+            var info = new StackPanel { Spacing = 4 };
+            var titleLink = new HyperlinkButton
+            {
+                Content = new TextBlock { Text = $"{task.Work.Title} · {task.ChapterTitle}",
+                    FontWeight = FontWeights.SemiBold, TextWrapping = TextWrapping.Wrap },
+                Padding = new Thickness(0), HorizontalAlignment = HorizontalAlignment.Left,
+            };
+            titleLink.Click += (_, _) => callbacks.OpenWork(task.Work, false);
+            info.Children.Add(titleLink);
+            var label = new TextBlock
+            {
+                Text = $"{StateLabel(task.Status)} · {task.CompletedUnits}/{task.TotalUnits}",
+                FontFamily = ParkTheme.MonoFont,
+                FontSize = 12,
+                Foreground = c.OnSurfaceVariant,
+            };
+            info.Children.Add(label);
+            grid.Children.Add(info);
+            var pb = new ProgressBar
+            {
+                Minimum = 0, Maximum = 1, Value = task.ProgressRatio,
+                VerticalAlignment = VerticalAlignment.Center, Tag = task.Uid,
+            };
+            Grid.SetColumn(pb, 1);
+            grid.Children.Add(pb);
+            bars[task.Uid] = (pb, label);
+            var btns = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
+            if (task.Status == DownloadStatus.Completed && task.Work.MediaKind == "comic")
+            {
+                btns.Children.Add(ComicExportControls.Menu(task, manager, feedback));
+                btns.Children.Add(ParkKit.TonalButton(L.Tr("开始阅读"), onClick: async () =>
+                {
+                    var chapters = await AppHost.Instance.Library.GetChapterProgressAsync(task.Work.Source, task.Work.Id);
+                    int page = chapters.GetValueOrDefault(task.ChapterId)?.LastPage ?? 0;
+                    hostWindow.NavigatePrimary(() => WorkDetailAndReadersViews.CreateComicReaderView(task.Work, task.ChapterId, task.ChapterTitle, page, hostWindow, task));
+                }));
+            }
+            if (task.Status is DownloadStatus.Queued or DownloadStatus.Running)
+                btns.Children.Add(ParkKit.TonalButton(L.Tr("暂停"), onClick: () => AppHost.Instance.Downloads.Pause(task.Uid)));
+            else if (task.Status is DownloadStatus.Paused or DownloadStatus.Failed)
+                btns.Children.Add(ParkKit.TonalButton(L.Tr("继续"), onClick: () => AppHost.Instance.Downloads.ResumeTask(task.Uid)));
+            btns.Children.Add(ParkKit.TonalButton(L.Tr("删除"), onClick: () => _ = ConfirmRemoval([task])));
+            Grid.SetColumn(btns, 2);
+            grid.Children.Add(btns);
+        }
+
+        void OnTaskContainer(ListViewBase sender, ContainerContentChangingEventArgs args)
+        {
+            if (args.InRecycleQueue)
+            {
+                if (args.ItemContainer.ContentTemplateRoot is Grid old && old.Tag is string uid)
+                    bars.Remove(uid);
+                return;
+            }
+            if (args.Phase != 0 || args.Item is not DownloadTaskItem task) return;
+            if (args.ItemContainer.ContentTemplateRoot is not Grid grid)
+            {
+                args.RegisterUpdateCallback(OnTaskContainer);
+                return;
+            }
+            BindTask(grid, task);
+        }
+
         void RenderTasks()
         {
-            if (listHost.Children.OfType<ListView>().FirstOrDefault() is { } previous)
-                previous.SelectionChanged -= SelectionChanged;
-            listHost.Children.Clear();
             var state = (statusFilter.SelectedItem as ComboBoxItem)?.Tag as DownloadStatus?;
             var kind = (mediaFilter.SelectedItem as ComboBoxItem)?.Tag as string;
             var tasks = manager.Snapshot().Where(t => (state is null || state == t.Status) && (kind is null || kind == t.Work.MediaKind)).ToList();
             selected.IntersectWith(tasks.Select(task => task.Uid));
             removeSelected.IsEnabled = !showingDialog && selected.Count > 0;
             var damaged = manager.InvalidRecords().Where(_ => state is null or DownloadStatus.Failed).ToList();
+            var movies = manager.StoredMovies.Where(m => (state is null || state == m.Status) && (kind is null || kind == "video")).ToList();
+            var signature = string.Join('\n', tasks.Select(t => $"{t.Uid}\u001f{t.Status}\u001f{t.TotalUnits}"))
+                + "\n#" + string.Join('\n', damaged.Select(record => record.Key))
+                + "\n#" + string.Join('\n', movies.Select(movie => $"{movie.Work.Uid}\u001f{movie.Status}\u001f{movie.Available.Count}"));
+            if (taskList is not null && signature == taskSignature)
+            {
+                foreach (var task in tasks)
+                {
+                    if (!bars.TryGetValue(task.Uid, out var ui) || ui.Bar.Tag as string != task.Uid) continue;
+                    ui.Bar.Value = task.ProgressRatio;
+                    ui.Label.Text = $"{StateLabel(task.Status)} · {task.CompletedUnits}/{task.TotalUnits}";
+                }
+                return;
+            }
+            taskSignature = signature;
+            bars.Clear();
+            listHost.Children.Clear();
             foreach (var record in damaged)
             {
                 var panel = new StackPanel { Spacing = 6 };
@@ -244,7 +337,6 @@ public static class LibraryAndSettingsViews
                 panel.Children.Add(actions);
                 listHost.Children.Add(panel);
             }
-            var movies = manager.StoredMovies.Where(m => (state is null || state == m.Status) && (kind is null || kind == "video")).ToList();
             foreach (var movie in movies)
             {
                 var chapters = new StackPanel { Spacing = 6 };
@@ -318,8 +410,16 @@ public static class LibraryAndSettingsViews
                 }
                 listHost.Children.Add(new Expander { Header = movie.Work.Title, Content = chapters, HorizontalAlignment = HorizontalAlignment.Stretch });
             }
+            resultsRow.Height = tasks.Count == 0 ? GridLength.Auto : new GridLength(1, GridUnitType.Star);
             if (tasks.Count == 0)
             {
+                if (taskList is not null)
+                {
+                    taskList.ContainerContentChanging -= OnTaskContainer;
+                    taskList.SelectionChanged -= SelectionChanged;
+                    taskList = null;
+                }
+                resultsHost.Children.Clear();
                 if (damaged.Count == 0 && movies.Count == 0)
                 {
                     empty=ParkKit.EmptyState("\uE896",L.Tr("下载"),L.Tr("没有结果"));
@@ -329,84 +429,53 @@ public static class LibraryAndSettingsViews
                 return;
             }
 
-            var rows = tasks.Select(t =>
+            if (taskList is null)
             {
-                var g = new Grid { ColumnSpacing = 14, Tag = t.Uid };
-                g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-                g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(180) });
-                g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-
-                var info = new StackPanel { Spacing = 4 };
-                var titleLink = new HyperlinkButton
+                taskTemplate ??= (DataTemplate)XamlReader.Load("""
+                    <DataTemplate xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation">
+                        <Grid ColumnSpacing="14" Padding="0,6,0,6">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="180"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                        </Grid>
+                    </DataTemplate>
+                    """);
+                taskList = new ListView
                 {
-                    Content = new TextBlock { Text = $"{t.Work.Title} · {t.ChapterTitle}",
-                        FontWeight = FontWeights.SemiBold, TextWrapping = TextWrapping.Wrap },
-                    Padding = new Thickness(0), HorizontalAlignment = HorizontalAlignment.Left,
+                    SelectionMode = ListViewSelectionMode.Extended,
+                    HorizontalContentAlignment = HorizontalAlignment.Stretch,
+                    ItemTemplate = taskTemplate,
                 };
-                titleLink.Click += (_, _) => callbacks.OpenWork(t.Work, false);
-                info.Children.Add(titleLink);
-                info.Children.Add(new TextBlock
-                {
-                    Text = $"{StateLabel(t.Status)} · {t.CompletedUnits}/{t.TotalUnits}",
-                    FontFamily = ParkTheme.MonoFont,
-                    FontSize = 12,
-                    Foreground = c.OnSurfaceVariant,
-                });
-                g.Children.Add(info);
-
-                var pb = new ProgressBar
-                {
-                    Minimum = 0,
-                    Maximum = 1,
-                    Value = t.ProgressRatio,
-                    VerticalAlignment = VerticalAlignment.Center,
-                };
-                Grid.SetColumn(pb, 1);
-                g.Children.Add(pb);
-
-                var btns = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
-                var captured = t;
-                if(t.Status==DownloadStatus.Completed && t.Work.MediaKind=="comic")
-                {
-                    btns.Children.Add(ComicExportControls.Menu(captured, manager, feedback));
-                    btns.Children.Add(ParkKit.TonalButton(L.Tr("开始阅读"),onClick:async () => {
-                        var chapters=await AppHost.Instance.Library.GetChapterProgressAsync(captured.Work.Source,captured.Work.Id);
-                        int page=chapters.GetValueOrDefault(captured.ChapterId)?.LastPage??0;
-                        hostWindow.NavigatePrimary(()=>WorkDetailAndReadersViews.CreateComicReaderView(captured.Work,captured.ChapterId,captured.ChapterTitle,page,hostWindow,captured));
-                    }));
-                }
-                if (t.Status is DownloadStatus.Queued or DownloadStatus.Running)
-                    btns.Children.Add(ParkKit.TonalButton(L.Tr("暂停"), onClick: () => AppHost.Instance.Downloads.Pause(captured.Uid)));
-                else if (t.Status is DownloadStatus.Paused or DownloadStatus.Failed)
-                    btns.Children.Add(ParkKit.TonalButton(L.Tr("继续"), onClick: () => AppHost.Instance.Downloads.ResumeTask(captured.Uid)));
-
-                btns.Children.Add(ParkKit.TonalButton(L.Tr("删除"), onClick: () => _ = ConfirmRemoval([captured])));
-                Grid.SetColumn(btns, 2);
-                g.Children.Add(btns);
-                return g;
-            });
-
-            var list = new ListView { SelectionMode = ListViewSelectionMode.Extended, HorizontalContentAlignment = HorizontalAlignment.Stretch };
-            foreach (var row in rows)
-            {
-                list.Items.Add(row);
-                if (selected.Contains((string)row.Tag)) list.SelectedItems.Add(row);
+                taskList.ContainerContentChanging += OnTaskContainer;
+                taskList.SelectionChanged += SelectionChanged;
+                resultsHost.Children.Add(taskList);
             }
-            list.SelectionChanged += SelectionChanged;
-            listHost.Children.Add(list);
+            taskList.SelectionChanged -= SelectionChanged;
+            taskList.ItemsSource = tasks;
+            foreach (var task in tasks)
+                if (selected.Contains(task.Uid)) taskList.SelectedItems.Add(task);
+            taskList.SelectionChanged += SelectionChanged;
         }
 
         void SelectionChanged(object sender, SelectionChangedEventArgs args)
         {
-            foreach (var row in args.RemovedItems.OfType<Grid>()) selected.Remove((string)row.Tag);
-            foreach (var row in args.AddedItems.OfType<Grid>()) selected.Add((string)row.Tag);
+            foreach (var task in args.RemovedItems.OfType<DownloadTaskItem>()) selected.Remove(task.Uid);
+            foreach (var task in args.AddedItems.OfType<DownloadTaskItem>()) selected.Add(task.Uid);
             removeSelected.IsEnabled = !showingDialog && selected.Count > 0;
         }
 
-        void Handler() => stack.DispatcherQueue.TryEnqueue(() =>
+        var refreshQueued = 0;
+        void Handler()
         {
-            if (stack.IsLoaded) RenderTasks();
-        });
+            if (Interlocked.Exchange(ref refreshQueued, 1) == 1) return;
+            stack.DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
+            {
+                refreshQueued = 0;
+                if (stack.IsLoaded) RenderTasks();
+            });
+        }
         mediaFilter.SelectionChanged += (_, _) =>
         {
             hostWindow.DownloadMediaFilter = (mediaFilter.SelectedItem as ComboBoxItem)?.Tag as string;
@@ -425,7 +494,18 @@ public static class LibraryAndSettingsViews
             RenderTasks();
         };
         stack.Unloaded += (_, _) => manager.TasksChanged -= Handler;
-        return new ScrollViewer { Content = stack };
+        var page = new Grid();
+        page.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        page.RowDefinitions.Add(resultsRow);
+        page.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        Grid.SetRow(stack, 0);
+        page.Children.Add(stack);
+        Grid.SetRow(resultsHost, 1);
+        page.Children.Add(resultsHost);
+        games.Margin = new Thickness(24, 0, 24, 24);
+        Grid.SetRow(games, 2);
+        page.Children.Add(games);
+        return page;
     }
 
     internal enum SubscriptionSection { Overview, Targets, Updates }
