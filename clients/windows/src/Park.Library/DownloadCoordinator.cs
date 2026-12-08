@@ -151,7 +151,7 @@ public sealed partial class DownloadCoordinator
         }
     }
 
-    public async Task LoadFromDatabaseAsync(CancellationToken ct = default)
+    public async Task LoadFromDatabaseAsync(CancellationToken ct = default, bool start = true)
     {
         var (loaded, invalid, movies) = await _db.ReadAsync(async conn =>
         {
@@ -186,8 +186,10 @@ public sealed partial class DownloadCoordinator
             catch (IOException) { /* 保留删除意图，允许从下载页重试。 */ }
             catch (UnauthorizedAccessException) { /* 下载目录可能暂时不可访问。 */ }
         }
-        PumpQueue();
+        if (start) PumpQueue();
     }
+
+    public void StartPending() => PumpQueue();
 
     public async Task RecoverRecordAsync(string uid, bool remove, CancellationToken ct = default)
     {

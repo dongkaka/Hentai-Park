@@ -206,7 +206,11 @@ internal static class AlbumViews
                 using var stream = new Windows.Storage.Streams.InMemoryRandomAccessStream();
                 await stream.WriteAsync(bytes.AsBuffer());
                 stream.Seek(0);
-                var bitmap = new Microsoft.UI.Xaml.Media.Imaging.BitmapImage();
+                var bitmap = new Microsoft.UI.Xaml.Media.Imaging.BitmapImage
+                {
+                    DecodePixelType = Microsoft.UI.Xaml.Media.Imaging.DecodePixelType.Logical,
+                    DecodePixelHeight = 170,
+                };
                 await bitmap.SetSourceAsync(stream);
                 request.Token.ThrowIfCancellationRequested();
                 image.Source = bitmap;

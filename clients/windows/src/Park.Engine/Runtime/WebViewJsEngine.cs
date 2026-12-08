@@ -34,17 +34,37 @@ public sealed class WebViewJsEngine : IAsyncDisposable
     private readonly SourceCookieStore _cookies;
     private readonly Func<string, JsonObject, bool, Task>? _onPersist;
     private readonly SemaphoreSlim _envLock = new(1, 1);
+    private readonly SemaphoreSlim _runtimeCreate = new(1, 1);
     private CoreWebView2Environment? _environment;
     private string? _runtimeJs;
     private string? _runtimeSha256;
     private bool _suspended;
     private bool _disposed;
+    private static int _boundThread;
+    private static TaskFactory? _boundUi;
     private readonly int _ownerThread = Environment.CurrentManagedThreadId;
     private readonly TaskFactory? _ui = SynchronizationContext.Current is null ? null
         : new TaskFactory(CancellationToken.None, TaskCreationOptions.DenyChildAttach, TaskContinuationOptions.None,
             TaskScheduler.FromCurrentSynchronizationContext());
     private nint _parent;
-    private bool NeedsDispatch => _ui is not null && Environment.CurrentManagedThreadId != _ownerThread;
+    private TaskFactory? Ui => _boundUi ?? _ui;
+    private bool NeedsDispatch => Ui is not null && Environment.CurrentManagedThreadId != (_boundUi is null ? _ownerThread : _boundThread);
+
+    /// <summary>
+    /// Captures the WinUI dispatcher before startup work moves to the thread pool.
+    /// WebView2 controllers still have to be created on this thread.
+    /// </summary>
+    public static void BindUiThread()
+    {
+        if (_boundUi is not null) return;
+        if (SynchronizationContext.Current is null) throw new InvalidOperationException("UI scheduler unavailable");
+        _boundThread = Environment.CurrentManagedThreadId;
+        _boundUi = new TaskFactory(CancellationToken.None, TaskCreationOptions.DenyChildAttach, TaskContinuationOptions.None,
+            TaskScheduler.FromCurrentSynchronizationContext());
+    }
+
+    private Task<T> OnUi<T>(Func<Task<T>> work, CancellationToken ct) => Ui!.StartNew(work, ct).Unwrap();
+    private Task OnUi(Func<Task> work) => Ui!.StartNew(work).Unwrap();
 
     public void ChangeParent(nint parent)
     {
@@ -127,13 +147,18 @@ public sealed class WebViewJsEngine : IAsyncDisposable
     /// </summary>
     public async Task<ScriptProbeResult> ProbeScriptAsync(string scriptCode, nint hostWindowHandle, CancellationToken ct = default)
     {
-        if (NeedsDispatch) return await _ui!.StartNew(() => ProbeScriptAsync(scriptCode, hostWindowHandle, ct), ct).Unwrap();
+        if (NeedsDispatch) return await OnUi(() => ProbeScriptAsync(scriptCode, hostWindowHandle, ct), ct);
         if (_disposed || _suspended) throw new SourceError("CANCELLED", "应用正在关闭");
-        var env = await EnsureEnvironmentAsync();
-        var runtimeJs = await GetRuntimeCodeAsync(ct);
-
-        await using var sandbox = new IsolatedSourceRuntime(string.Empty, sandboxed: true, env, runtimeJs, _http, _cookies, _onPersist);
-        return await sandbox.LoadAndProbeAsync(scriptCode, hostWindowHandle, ct);
+        await _runtimeCreate.WaitAsync(ct);
+        try
+        {
+            if (_disposed || _suspended) throw new SourceError("CANCELLED", "应用正在关闭");
+            var env = await EnsureEnvironmentAsync();
+            var runtimeJs = await GetRuntimeCodeAsync(ct);
+            await using var sandbox = new IsolatedSourceRuntime(string.Empty, sandboxed: true, env, runtimeJs, _http, _cookies, _onPersist);
+            return await sandbox.LoadAndProbeAsync(scriptCode, hostWindowHandle, ct);
+        }
+        finally { _runtimeCreate.Release(); }
     }
 
     public async Task<JsonNode?> InvokeAsync(
@@ -146,7 +171,7 @@ public sealed class WebViewJsEngine : IAsyncDisposable
         CancellationToken ct = default,
         Action<SourceManifest>? loaded = null, ReviewSitePage? review = null, bool requireCurrentScript = false)
     {
-        if (NeedsDispatch) return await _ui!.StartNew(() => InvokeAsync(sourceKey, scriptCode, initialState, method, args, hostWindowHandle, ct, loaded, review, requireCurrentScript), ct).Unwrap();
+        if (NeedsDispatch) return await OnUi(() => InvokeAsync(sourceKey, scriptCode, initialState, method, args, hostWindowHandle, ct, loaded, review, requireCurrentScript), ct);
         if (_disposed || _suspended) throw new SourceError("CANCELLED", "应用正在关闭");
         await EvictIdleOrOverflowAsync();
 
@@ -155,20 +180,34 @@ public sealed class WebViewJsEngine : IAsyncDisposable
 
         if (!_pool.TryGetValue(sourceKey, out var runtime))
         {
-            runtime = new IsolatedSourceRuntime(sourceKey, sandboxed: false, env, runtimeJs, _http, _cookies, _onPersist);
+            // One controller at a time. Several home shelves otherwise freeze the dispatcher during cold WebView2 startup.
+            await _runtimeCreate.WaitAsync(ct);
             try
             {
-                await runtime.LoadAndSetupAsync(scriptCode, initialState, _parent == 0 ? hostWindowHandle : _parent, ct);
-                if (_parent != 0) runtime.ChangeParent(_parent);
+                if (!_pool.TryGetValue(sourceKey, out runtime))
+                {
+                    var created = new IsolatedSourceRuntime(sourceKey, sandboxed: false, env, runtimeJs, _http, _cookies, _onPersist);
+                    try
+                    {
+                        await created.LoadAndSetupAsync(scriptCode, initialState, _parent == 0 ? hostWindowHandle : _parent, ct);
+                        if (_parent != 0) created.ChangeParent(_parent);
+                    }
+                    catch { await created.DisposeAsync(); throw; }
+                    _pool[sourceKey] = runtime = created;
+                }
+                else if (initialState["settings"] is JsonObject raced)
+                {
+                    await runtime.ApplySettingsAsync(raced, ct);
+                }
             }
-            catch { await runtime.DisposeAsync(); throw; }
-            _pool[sourceKey] = runtime;
+            finally { _runtimeCreate.Release(); }
         }
         else if (initialState["settings"] is JsonObject settings)
         {
             await runtime.ApplySettingsAsync(settings, ct);
         }
 
+        if (runtime is null) throw new InvalidOperationException();
         if (requireCurrentScript && !runtime.MatchesScript(scriptCode))
             throw new SourceError("CONFIG", "站点脚本已更改，请重新打开资源");
         loaded?.Invoke(runtime.Manifest);
@@ -177,7 +216,7 @@ public sealed class WebViewJsEngine : IAsyncDisposable
 
     public async Task SuspendAsync()
     {
-        if (NeedsDispatch) { await _ui!.StartNew(SuspendAsync).Unwrap(); return; }
+        if (NeedsDispatch) { await OnUi(SuspendAsync); return; }
         _suspended = true;
         foreach (var rt in _pool.Values)
             await rt.WaitPendingBridgeCallsAsync();
@@ -187,7 +226,7 @@ public sealed class WebViewJsEngine : IAsyncDisposable
 
     public async Task DisposeRuntimeAsync(string sourceKey)
     {
-        if (NeedsDispatch) { await _ui!.StartNew(() => DisposeRuntimeAsync(sourceKey)).Unwrap(); return; }
+        if (NeedsDispatch) { await OnUi(() => DisposeRuntimeAsync(sourceKey)); return; }
         if (_pool.TryRemove(sourceKey, out var rt))
             await rt.DisposeAsync();
     }
@@ -214,7 +253,7 @@ public sealed class WebViewJsEngine : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
-        if (NeedsDispatch) { await _ui!.StartNew(() => DisposeAsync().AsTask()).Unwrap(); return; }
+        if (NeedsDispatch) { await OnUi(() => DisposeAsync().AsTask()); return; }
         _disposed = true;
         foreach (var (key, runtime) in _pool.ToArray())
         {

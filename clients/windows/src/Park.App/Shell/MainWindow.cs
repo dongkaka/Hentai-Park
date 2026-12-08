@@ -47,6 +47,7 @@ public sealed class MainWindow : Window
     private Border? _videoFrame;
 
     private static readonly HashSet<MainWindow> OpenWindows = [];
+    private static int _backgroundWorkStarted;
     private static long? _inactiveSince;
     private static DispatcherTimer? _lockTimer;
     private static bool _locked;
@@ -247,8 +248,24 @@ public sealed class MainWindow : Window
         NativeWindowHelper.ConfigureCustomTitleBar(this, _titleBarDragRegion, c.IsDark);
 
         RefreshOverlaysVisibility();
-        if (_standaloneWork is null) SelectPrimarySection("discover", domainFilter: null);
-        else NavigatePrimary(() => WorkDetailAndReadersViews.CreateWorkDetailView(_standaloneWork, this, CreateCallbacks()), recordHistory: false);
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            if (!OpenWindows.Contains(this)) return;
+            if (_standaloneWork is null) SelectPrimarySection("discover", domainFilter: null);
+            else NavigatePrimary(() => WorkDetailAndReadersViews.CreateWorkDetailView(_standaloneWork, this, CreateCallbacks()), recordHistory: false);
+        });
+        DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
+        {
+            if (Interlocked.Exchange(ref _backgroundWorkStarted, 1) != 0) return;
+            _ = WarmRuntimeAsync();
+            AppHost.Instance.StartPendingDownloads();
+        });
+    }
+
+    private static async Task WarmRuntimeAsync()
+    {
+        try { await AppHost.Instance.JsEngine.EnsureEnvironmentAsync(); }
+        catch { /* 打开站点时再显示失败。 */ }
     }
 
     private Grid BuildTitleBar(ParkBrushScheme c)
@@ -549,7 +566,9 @@ public sealed class MainWindow : Window
             _backStack.Push((_currentPageBuilder, retained, tab));
         }
         _currentPageBuilder = pageBuilder;
-        _primaryStageHost.Child = pageBuilder();
+        var page = pageBuilder();
+        _primaryStageHost.Child = page;
+        PageMotion.FadeIn(page);
         if (_workspaceTabs is not null)
             _workspaceTabs.SelectedIndex = 0;
         UpdateBackButtonState();
@@ -566,7 +585,10 @@ public sealed class MainWindow : Window
         if (_backStack.Count == 0) return;
         var prev = _backStack.Pop();
         _currentPageBuilder = prev.Build;
-        _primaryStageHost.Child = prev.View ?? prev.Build();
+        var fresh = prev.View is null;
+        var page = prev.View ?? prev.Build();
+        _primaryStageHost.Child = page;
+        if (fresh) PageMotion.FadeIn(page);
         if (prev.Tab is not null && _workspaceTabs.TabItems.Contains(prev.Tab)) _workspaceTabs.SelectedItem = prev.Tab;
         UpdateBackButtonState();
     }

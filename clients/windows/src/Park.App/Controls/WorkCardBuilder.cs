@@ -70,7 +70,8 @@ public static class WorkCardBuilder
 
         if (!string.IsNullOrEmpty(item.Cover))
         {
-            _ = LoadCoverIntoImageAsync(srcManifest, item.Cover, img, placeholderIcon);
+            _ = LoadCoverIntoImageAsync(srcManifest, item.Cover, img, placeholderIcon,
+                decodeWidth: double.IsNaN(width) ? 480 : Math.Max(1, (int)Math.Ceiling(width)));
         }
 
         // Single badge layer on cover per ANDROID.md / WINDOWS.md (omitted on live cards)
@@ -182,7 +183,7 @@ public static class WorkCardBuilder
             thumbBox.Children.Add(icon);
             thumbBox.Children.Add(img);
             if (!string.IsNullOrEmpty(item.Cover))
-                _ = LoadCoverIntoImageAsync(srcManifest, item.Cover, img, icon);
+                _ = LoadCoverIntoImageAsync(srcManifest, item.Cover, img, icon, decodeWidth: 72);
 
             Grid.SetColumn(thumbBox, 0);
             grid.Children.Add(thumbBox);
@@ -273,24 +274,75 @@ public static class WorkCardBuilder
         return button;
     }
 
-    public static async Task LoadCoverIntoImageAsync(SourceManifest? source, string url, Image targetImage, UIElement? placeholderToHide = null)
+    private static readonly SemaphoreSlim CoverDecodes = new(3, 3);
+    private static readonly DependencyProperty CoverLoadProperty = DependencyProperty.RegisterAttached(
+        "CoverLoad", typeof(CancellationTokenSource), typeof(WorkCardBuilder), new PropertyMetadata(null));
+
+    internal static void CancelCoverLoad(Image image)
     {
+        if (image.GetValue(CoverLoadProperty) is CancellationTokenSource cts)
+            cts.Cancel();
+    }
+
+    public static async Task LoadCoverIntoImageAsync(SourceManifest? source, string url, Image targetImage, UIElement? placeholderToHide = null, int decodeWidth = 960)
+    {
+        var queue = targetImage.DispatcherQueue;
+        var cts = new CancellationTokenSource();
+        var previous = targetImage.GetValue(CoverLoadProperty) as CancellationTokenSource;
+        targetImage.SetValue(CoverLoadProperty, cts);
+        var acquired = false;
         try
         {
-            var bytes = await AppHost.Instance.Images.FetchImageBytesAsync(source, url);
-            using var stream = new InMemoryRandomAccessStream();
-            await stream.WriteAsync(bytes.AsBuffer());
-            stream.Seek(0);
-
-            var bmp = new BitmapImage();
-            await bmp.SetSourceAsync(stream);
-            targetImage.Source = bmp;
-            if (placeholderToHide is not null)
-                placeholderToHide.Visibility = Visibility.Collapsed;
+            try { previous?.Cancel(); }
+            catch (ObjectDisposedException) { }
+            var bytes = await AppHost.Instance.Images.FetchImageBytesAsync(source, url, ct: cts.Token).ConfigureAwait(false);
+            await CoverDecodes.WaitAsync(cts.Token).ConfigureAwait(false);
+            acquired = true;
+            var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            if (!queue.TryEnqueue(async () =>
+            {
+                try
+                {
+                    if (cts.IsCancellationRequested || !ReferenceEquals(targetImage.GetValue(CoverLoadProperty), cts)) return;
+                    using var stream = new InMemoryRandomAccessStream();
+                    await stream.WriteAsync(bytes.AsBuffer());
+                    stream.Seek(0);
+                    var bmp = new BitmapImage();
+                    var pixels = decodeWidth < 1 ? 960 : decodeWidth;
+                    bmp.DecodePixelType = DecodePixelType.Logical;
+                    bmp.DecodePixelWidth = pixels;
+                    await bmp.SetSourceAsync(stream);
+                    if (cts.IsCancellationRequested || !ReferenceEquals(targetImage.GetValue(CoverLoadProperty), cts)) return;
+                    targetImage.Source = bmp;
+                    if (placeholderToHide is not null)
+                        placeholderToHide.Visibility = Visibility.Collapsed;
+                }
+                catch
+                {
+                    // Keep clean semantic icon placeholder on failure
+                }
+                finally { done.TrySetResult(); }
+            })) return;
+            await done.Task.ConfigureAwait(false);
         }
+        catch (OperationCanceledException) { }
         catch
         {
             // Keep clean semantic icon placeholder on failure
+        }
+        finally
+        {
+            if (acquired) CoverDecodes.Release();
+            var cleanup = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            if (queue.TryEnqueue(() =>
+            {
+                if (ReferenceEquals(targetImage.GetValue(CoverLoadProperty), cts))
+                    targetImage.ClearValue(CoverLoadProperty);
+                cts.Dispose();
+                cleanup.TrySetResult();
+            }))
+                await cleanup.Task.ConfigureAwait(false);
+            else cts.Dispose();
         }
     }
 

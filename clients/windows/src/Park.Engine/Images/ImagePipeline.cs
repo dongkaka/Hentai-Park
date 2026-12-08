@@ -57,20 +57,24 @@ public sealed class ImagePipeline
     {
         var cacheHash = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(cacheIdentity)));
         var cacheFile = Path.Combine(AppPaths.CacheDir, "images", partition, $"{cacheHash}.img");
+        var generation = Volatile.Read(ref _generation);
 
-        long generation;
-        await _disk.WaitAsync(ct).ConfigureAwait(false);
-        try
+        if (!refresh)
         {
-            generation = _generation;
-            if (!refresh && File.Exists(cacheFile))
+            try
             {
-                var cached = await File.ReadAllBytesAsync(cacheFile, ct).ConfigureAwait(false);
-                if (IsSupportedImageMagic(cached)) return cached;
-                try { File.Delete(cacheFile); } catch (IOException) { }
+                if (File.Exists(cacheFile))
+                {
+                    var cached = await File.ReadAllBytesAsync(cacheFile, ct).ConfigureAwait(false);
+                    if (IsSupportedImageMagic(cached) && generation == Volatile.Read(ref _generation))
+                        return cached;
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // A cache clear can delete the file while it is being read.
             }
         }
-        finally { _disk.Release(); }
 
         var decoded = await load().ConfigureAwait(false);
 
@@ -94,7 +98,7 @@ public sealed class ImagePipeline
         await _disk.WaitAsync().ConfigureAwait(false);
         try
         {
-            _generation++;
+            Interlocked.Increment(ref _generation);
             await Task.Run(() =>
             {
                 var root = new DirectoryInfo(Path.Combine(AppPaths.CacheDir, "images"));

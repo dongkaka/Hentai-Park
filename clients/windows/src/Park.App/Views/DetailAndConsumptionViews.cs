@@ -103,7 +103,7 @@ public static class WorkDetailAndReadersViews
                     coverBox.Children.Add(phIcon);
                     coverBox.Children.Add(coverImg);
                     if (!string.IsNullOrEmpty(detail.Item.Cover))
-                        _ = WorkCardBuilder.LoadCoverIntoImageAsync(srcRec?.Manifest, detail.Item.Cover, coverImg, phIcon);
+                        _ = WorkCardBuilder.LoadCoverIntoImageAsync(srcRec?.Manifest, detail.Item.Cover, coverImg, phIcon, decodeWidth: (int)coverWidth);
                     heroGrid.Children.Add(coverBox);
 
                     var rightCol = new StackPanel { Spacing = 14 };
